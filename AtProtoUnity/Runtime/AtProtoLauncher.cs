@@ -176,12 +176,12 @@ namespace AtProtoUnity
                 launcher.pipe = await Task.Run(OpenPipe, cancellationToken);
                 new Thread(launcher.ReadFrames) { IsBackground = true, Name = "AtProtoLauncher" }.Start();
 #endif
-                var hello = await launcher.RequestAsync(
-                    "hello",
-                    WasLaunched
-                        ? new JObject { ["launchToken"] = LaunchToken }
-                        : new JObject { ["devGameUri"] = devGameUri.Trim(), ["pid"] = System.Diagnostics.Process.GetCurrentProcess().Id },
-                    cancellationToken);
+                var payload = WasLaunched
+                    ? new JObject { ["launchToken"] = LaunchToken }
+                    : new JObject { ["devGameUri"] = devGameUri.Trim(), ["pid"] = System.Diagnostics.Process.GetCurrentProcess().Id };
+                // So no overlay window shows over the game before AtProtoLauncherOverlay says which it draws.
+                payload["overlay"] = Screen.fullScreenMode == FullScreenMode.ExclusiveFullScreen ? "engine" : "desktop";
+                var hello = await launcher.RequestAsync("hello", payload, cancellationToken);
                 if (!hello.Succeeded)
                 {
                     launcher.Dispose();
