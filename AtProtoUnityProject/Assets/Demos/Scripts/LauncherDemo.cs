@@ -8,6 +8,7 @@ public class LauncherDemo : MonoBehaviour
 {
     public AtProtoLogin Login;
     public AtProtoReader Reader;
+    public AtProtoLauncherOverlay Overlay;
     public string ServiceAuthAudience = "did:web:at-games.mhdante.com#atmosphere";
     // Protocol empty uses the game's URI.
     public AtProtoLobbyOptions LobbyOptions = new() { Name = "Demo lobby" };
@@ -164,6 +165,8 @@ public class LauncherDemo : MonoBehaviour
 
     void OnGUI()
     {
+        // The overlay takes the input while it is open; gameplay input should stop too.
+        GUI.enabled = Overlay == null || !Overlay.IsOpen;
         scroll = GUILayout.BeginScrollView(scroll);
         var text = new StringBuilder();
         text.AppendLine("Login: " + Login.State + (Login.LastError != null ? " - " + Login.LastError.Message : ""));
@@ -176,6 +179,9 @@ public class LauncherDemo : MonoBehaviour
         }
         if (ServiceAuthToken != null)
             text.AppendLine("Service auth: " + ServiceAuthToken);
+        if (Overlay != null)
+            text.AppendLine($"Overlay: {Screen.fullScreenMode}, {(Overlay.IsEngine ? "in game" : "launcher window")}, Shift+F8"
+                + $" | frame {Overlay.FrameLatencyMs:F1} ms, upload {Overlay.UploadMs:F2} ms, input {Overlay.InputLatencyMs:F0} ms");
         GUILayout.Label(text.ToString());
 
         if (Login.State is AtProtoLoginState.SignedOut or AtProtoLoginState.Failed && GUILayout.Button("Login"))

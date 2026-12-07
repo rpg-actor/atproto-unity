@@ -55,6 +55,15 @@ namespace AtProtoUnity
         // Datagrams as they arrive; the oldest are dropped past MaxDatagrams.
         public readonly Queue<AtProtoDatagram> Datagrams = new();
         public const int MaxDatagrams = 4096;
+
+        // The overlay the game draws itself, as the launcher last told it (see AtProtoLauncherOverlay).
+        public bool OverlayOpen { get; private set; }
+        // Where the launcher writes its frames: a mapping name on Windows, a file path elsewhere.
+        public string OverlayMap { get; private set; }
+        // The overlay page's size, which input coordinates are in.
+        public int OverlayWidth { get; private set; }
+        public int OverlayHeight { get; private set; }
+        public int OverlayVersion { get; private set; }
         readonly byte[] sendFrame = new byte[7 + MaxDatagram];
 
         readonly Dictionary<int, JObject> responses = new();
@@ -171,7 +180,7 @@ namespace AtProtoUnity
                     "hello",
                     WasLaunched
                         ? new JObject { ["launchToken"] = LaunchToken }
-                        : new JObject { ["devGameUri"] = devGameUri.Trim() },
+                        : new JObject { ["devGameUri"] = devGameUri.Trim(), ["pid"] = System.Diagnostics.Process.GetCurrentProcess().Id },
                     cancellationToken);
                 if (!hello.Succeeded)
                 {
@@ -231,6 +240,17 @@ namespace AtProtoUnity
                         new AtProtoRequestError("The launcher connection closed."));
                 await Awaitable.NextFrameAsync(cancellationToken);
             }
+        }
+
+        // Sends a message that gets no answer.
+        public void Notify(string type, JObject payload)
+        {
+            if (!IsConnected)
+                return;
+            var message = new JObject { ["type"] = type };
+            if (payload != null)
+                message.Merge(payload);
+            Send(message.ToString(Formatting.None));
         }
 
         // Sends an XRPC call through the launcher's session; url is the PDS URL the SDK would have called.
@@ -797,6 +817,13 @@ namespace AtProtoUnity
                                 Join = (string)data?["join"],
                                 Lobby = (string)data?["lobby"]
                             };
+                            break;
+                        case "overlay":
+                            OverlayOpen = data?.Value<bool?>("open") == true;
+                            OverlayMap = (string)data?["map"];
+                            OverlayWidth = data?.Value<int?>("width") ?? 0;
+                            OverlayHeight = data?.Value<int?>("height") ?? 0;
+                            OverlayVersion++;
                             break;
                         case "lobbyUpdated": OnLobbyEvent(AtProtoLobbyEventType.Updated, data); break;
                         case "lobbyMemberJoined": OnLobbyEvent(AtProtoLobbyEventType.MemberJoined, data); break;

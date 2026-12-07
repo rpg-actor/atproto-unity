@@ -214,6 +214,7 @@ GameObject:
   - component: {fileID: 1835147633}
   - component: {fileID: 1835147632}
   - component: {fileID: 1835147631}
+  - component: {fileID: 1835147635}
   m_Layer: 0
   m_Name: Launcher Demo
   m_TagString: Untagged
@@ -235,7 +236,19 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::LauncherDemo
   Login: {fileID: 1835147633}
   Reader: {fileID: 1835147632}
+  Overlay: {fileID: 1835147635}
   ServiceAuthAudience: did:web:at-games.mhdante.com#atmosphere
+  LobbyOptions:
+    Access: 0
+    Protocol: 
+    Name: Demo lobby
+    MaxPlayers: 0
+    Joinable: 1
+    Game: 
+    Games: []
+    Transport: atproto
+    Relay: 
+  LobbyCollection: blue.checkmate.game
 --- !u!114 &1835147632
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -298,6 +311,21 @@ Transform:
   m_Children: []
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &1835147635
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1835147630}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 7b9f0d0897a02e1448c555dcaaa1608b, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: AtProtoUnity::AtProtoUnity.AtProtoLauncherOverlay
+  Login: {fileID: 1835147633}
+  Mode: 0
+  GuiDepth: -1000
 --- !u!1660057539 &9223372036854775807
 SceneRoots:
   m_ObjectHideFlags: 0
