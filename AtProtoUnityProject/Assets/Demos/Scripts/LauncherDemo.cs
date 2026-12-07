@@ -31,6 +31,7 @@ public class LauncherDemo : MonoBehaviour
     async Awaitable Start()
     {
         var cancellationToken = destroyCancellationToken;
+        CaptureFromCommandLine();
         while (Login.State != AtProtoLoginState.Authenticated)
             await Awaitable.NextFrameAsync(cancellationToken);
 
@@ -157,6 +158,26 @@ public class LauncherDemo : MonoBehaviour
         try
         {
             await task;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    // -screenshot <path>: what the game shows, every two seconds, for checking a fullscreen build remotely.
+    async void CaptureFromCommandLine()
+    {
+        var args = Environment.GetCommandLineArgs();
+        var at = Array.IndexOf(args, "-screenshot");
+        if (at < 0 || at + 1 >= args.Length)
+            return;
+        try
+        {
+            while (true)
+            {
+                ScreenCapture.CaptureScreenshot(args[at + 1]);
+                await Awaitable.WaitForSecondsAsync(2, destroyCancellationToken);
+            }
         }
         catch (OperationCanceledException)
         {
