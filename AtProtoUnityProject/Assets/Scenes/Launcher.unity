@@ -271,7 +271,7 @@ MonoBehaviour:
   handle: mhdante.com
   clientId: http://localhost
   oauthRedirectMode: 0
-  webGlClientMetadataUrl: 
+  webGlClientMetadataUrl: http://localhost
   webGlRedirectUri: 
   resource: 
   identityEndpoint: https://public.api.bsky.app
