@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -14,7 +15,7 @@ using UnityEngine;
 namespace AtProtoUnity
 {
     // Connection to the local atmosphere launcher, which holds the account session.
-    // Desktop talks over a named pipe, WebGL over a WebSocket.
+    // Desktop talks over a named pipe on Windows or a Unix domain socket elsewhere, WebGL over a WebSocket.
     public sealed class AtProtoLauncher : IDisposable
     {
         public const string WebSocketUrl = "ws://127.0.0.1:47823";
@@ -63,21 +64,49 @@ namespace AtProtoUnity
 #else
         readonly ConcurrentQueue<string> incoming = new();
         readonly ConcurrentQueue<byte[]> incomingBinary = new();
-        NamedPipeClientStream pipe;
+        Stream pipe;
         volatile bool closed;
 
-        public bool IsConnected => pipe != null && !closed && pipe.IsConnected;
+        public bool IsConnected => pipe != null && !closed;
 
+        static bool IsWindows => RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+
+        // A pipe name on Windows, a socket path elsewhere.
         public static string PipeName
         {
             get
             {
                 var name = Environment.GetEnvironmentVariable("ATMOSPHERE_PIPE");
+                if (!IsWindows)
+                    return string.IsNullOrEmpty(name)
+                        ? Path.Combine(Path.GetTempPath(), "atmosphere-" + Environment.UserName + ".sock")
+                        : name;
                 if (string.IsNullOrEmpty(name))
                     name = "atmosphere-" + Environment.UserName;
                 return name.StartsWith(PipePrefix, StringComparison.OrdinalIgnoreCase)
                     ? name.Substring(PipePrefix.Length)
                     : name;
+            }
+        }
+
+        static Stream OpenPipe()
+        {
+            if (IsWindows)
+            {
+                var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                pipe.Connect(1000);
+                return pipe;
+            }
+            var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            try
+            {
+                socket.Connect(new UnixDomainSocketEndPoint(PipeName));
+                return new NetworkStream(socket, true);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
             }
         }
 #endif
@@ -135,9 +164,7 @@ namespace AtProtoUnity
                 if (!launcher.IsConnected)
                     throw new IOException("Nothing is listening at " + WebSocketUrl + ".");
 #else
-                launcher.pipe = new NamedPipeClientStream(
-                    ".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-                await Task.Run(() => launcher.pipe.Connect(1000), cancellationToken);
+                launcher.pipe = await Task.Run(OpenPipe, cancellationToken);
                 new Thread(launcher.ReadFrames) { IsBackground = true, Name = "AtProtoLauncher" }.Start();
 #endif
                 var hello = await launcher.RequestAsync(
