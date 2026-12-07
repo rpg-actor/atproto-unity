@@ -51,6 +51,9 @@ namespace AtProtoUnity
 
         static double Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
+        void OnEnable() => AtProtoLauncher.OverlayInGame = true;
+        void OnDisable() => AtProtoLauncher.OverlayInGame = false;
+
         void Update()
         {
             var current = Login != null ? Login.Launcher : null;

@@ -64,6 +64,8 @@ namespace AtProtoUnity
         public int OverlayWidth { get; private set; }
         public int OverlayHeight { get; private set; }
         public int OverlayVersion { get; private set; }
+        // Set while an AtProtoLauncherOverlay is enabled, which draws the overlay in exclusive fullscreen.
+        public static bool OverlayInGame;
         readonly byte[] sendFrame = new byte[7 + MaxDatagram];
 
         readonly Dictionary<int, JObject> responses = new();
@@ -180,7 +182,7 @@ namespace AtProtoUnity
                     ? new JObject { ["launchToken"] = LaunchToken }
                     : new JObject { ["devGameUri"] = devGameUri.Trim(), ["pid"] = System.Diagnostics.Process.GetCurrentProcess().Id };
                 // So no overlay window shows over the game before AtProtoLauncherOverlay says which it draws.
-                payload["overlay"] = Screen.fullScreenMode == FullScreenMode.ExclusiveFullScreen ? "engine" : "desktop";
+                payload["overlay"] = OverlayInGame && Screen.fullScreenMode == FullScreenMode.ExclusiveFullScreen ? "engine" : "desktop";
                 var hello = await launcher.RequestAsync("hello", payload, cancellationToken);
                 if (!hello.Succeeded)
                 {
