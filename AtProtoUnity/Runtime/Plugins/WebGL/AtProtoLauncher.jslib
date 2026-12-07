@@ -5,7 +5,8 @@ mergeInto(LibraryManager.library, {
       return 0;
     }
     var rest = hash.split('&').filter(function (pair) {
-      return pair.indexOf('atmosphereLaunchToken=') !== 0 && pair.indexOf('atmosphereGame=') !== 0;
+      return pair.indexOf('atmosphereLaunchToken=') !== 0 && pair.indexOf('atmosphereGame=') !== 0
+        && pair.indexOf('atmosphereJoin=') !== 0;
     }).join('&');
     history.replaceState(history.state, '',
       window.location.pathname + window.location.search + (rest ? '#' + rest : ''));

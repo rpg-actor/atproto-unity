@@ -23,12 +23,17 @@ namespace AtProtoUnity
 
         public static string LaunchToken { get; private set; }
         public static string LaunchGameUri { get; private set; }
+        public static string LaunchJoin { get; private set; }
         public static bool WasLaunched => LaunchToken != null;
 
         public string Did { get; private set; }
         public string Handle { get; private set; }
         public string GameUri { get; private set; }
         public int SessionVersion { get; private set; }
+        // The game's private space; pass it as the space param of com.atproto.space.* calls.
+        public string Space { get; private set; }
+        // The latest Join the player clicked on a friend in the launcher.
+        public AtProtoLauncherJoin Join { get; private set; }
 
         readonly Dictionary<int, JObject> responses = new();
         int nextId;
@@ -61,6 +66,7 @@ namespace AtProtoUnity
 #if UNITY_WEBGL && !UNITY_EDITOR
             LaunchToken = null;
             LaunchGameUri = null;
+            LaunchJoin = null;
             var fragment = AtProtoLauncher_TakeLaunchFragment();
             foreach (var pair in (fragment ?? string.Empty).Split('&'))
             {
@@ -72,16 +78,20 @@ namespace AtProtoUnity
                 {
                     case "atmosphereLaunchToken": LaunchToken = value; break;
                     case "atmosphereGame": LaunchGameUri = value; break;
+                    case "atmosphereJoin": LaunchJoin = value; break;
                 }
             }
 #else
             LaunchToken = Environment.GetEnvironmentVariable("ATMOSPHERE_LAUNCH_TOKEN");
             LaunchGameUri = Environment.GetEnvironmentVariable("ATMOSPHERE_GAME");
+            LaunchJoin = Environment.GetEnvironmentVariable("ATMOSPHERE_JOIN");
 #endif
             if (string.IsNullOrEmpty(LaunchToken))
                 LaunchToken = null;
             if (string.IsNullOrEmpty(LaunchGameUri))
                 LaunchGameUri = null;
+            if (string.IsNullOrEmpty(LaunchJoin))
+                LaunchJoin = null;
         }
 
         // Uses the launch token when the launcher started this process, otherwise devGameUri (launcher dev mode).
@@ -123,6 +133,7 @@ namespace AtProtoUnity
                 launcher.Did = (string)hello.Value?["did"];
                 launcher.Handle = (string)hello.Value?["handle"];
                 launcher.GameUri = (string)hello.Value?["gameUri"];
+                launcher.Space = (string)hello.Value?["space"];
                 return AtProtoResult<AtProtoLauncher>.Success(launcher);
             }
             catch (OperationCanceledException)
@@ -277,11 +288,22 @@ namespace AtProtoUnity
 
                 if ((string)message["type"] == "event")
                 {
-                    if ((string)message["name"] == "sessionChanged")
+                    var data = message["data"] as JObject;
+                    switch ((string)message["name"])
                     {
-                        Did = (string)message["data"]?["did"];
-                        Handle = (string)message["data"]?["handle"];
-                        SessionVersion++;
+                        case "sessionChanged":
+                            Did = (string)data?["did"];
+                            Handle = (string)data?["handle"];
+                            SessionVersion++;
+                            break;
+                        case "join":
+                            Join = new AtProtoLauncherJoin
+                            {
+                                Did = (string)data?["did"],
+                                Handle = (string)data?["handle"],
+                                Join = (string)data?["join"]
+                            };
+                            break;
                     }
                     continue;
                 }
@@ -369,5 +391,12 @@ namespace AtProtoUnity
             return true;
         }
 #endif
+    }
+
+    public sealed class AtProtoLauncherJoin
+    {
+        public string Did;
+        public string Handle;
+        public string Join;
     }
 }
