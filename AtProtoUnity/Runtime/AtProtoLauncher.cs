@@ -32,8 +32,15 @@ namespace AtProtoUnity
         public int SessionVersion { get; private set; }
         // The game's private space; pass it as the space param of com.atproto.space.* calls.
         public string Space { get; private set; }
-        // The latest Join the player clicked on a friend in the launcher.
+        // The latest Join the player clicked on a friend or lobby in the launcher.
         public AtProtoLauncherJoin Join { get; private set; }
+        // The lobby this game hosts, joined or is waiting for; null when it is in none.
+        public AtProtoLobby CurrentLobby { get; private set; }
+        // Goes up whenever CurrentLobby changes.
+        public int LobbyVersion { get; private set; }
+        // Lobby events as they arrive; the oldest are dropped past MaxLobbyEvents.
+        public readonly Queue<AtProtoLobbyEvent> LobbyEvents = new();
+        public const int MaxLobbyEvents = 64;
 
         readonly Dictionary<int, JObject> responses = new();
         int nextId;
@@ -170,9 +177,12 @@ namespace AtProtoUnity
                     if (response.Value<bool?>("ok") == true)
                         return AtProtoResult<JToken>.Success(response["result"]);
                     var error = response["error"];
+                    var text = error?.Type == JTokenType.String ? (string)error : error?.ToString(Formatting.None);
+                    var code = (string)response["code"];
                     return AtProtoResult<JToken>.Failure(new AtProtoRequestError(
-                        "The launcher refused " + type + ": "
-                        + (error?.Type == JTokenType.String ? (string)error : error?.ToString(Formatting.None))));
+                        "The launcher refused " + type + ": " + text,
+                        0,
+                        code == null ? null : new JObject { ["error"] = code, ["message"] = text }.ToString(Formatting.None)));
                 }
                 if (!IsConnected)
                     return AtProtoResult<JToken>.Failure(
@@ -270,6 +280,322 @@ namespace AtProtoUnity
                 : AtProtoResult<string>.Success(token);
         }
 
+        public async Awaitable<AtProtoResult<AtProtoLobby>> CreateLobbyAsync(
+            AtProtoLobbyOptions options,
+            CancellationToken cancellationToken = default)
+        {
+            var crossplay = new JObject { ["protocol"] = options.Protocol, ["transport"] = "atproto" };
+            if (!string.IsNullOrEmpty(options.Relay))
+                crossplay["relay"] = options.Relay;
+            if (options.Connection != null)
+                crossplay["connection"] = JObject.FromObject(options.Connection);
+            var request = new JObject
+            {
+                ["access"] = options.Access.ToString().ToLowerInvariant(),
+                ["crossplay"] = crossplay,
+                ["joinable"] = options.Joinable
+            };
+            if (!string.IsNullOrEmpty(options.Name))
+                request["name"] = options.Name;
+            if (!string.IsNullOrEmpty(options.Game))
+                request["game"] = options.Game;
+            if (options.Games != null && options.Games.Length > 0)
+                request["games"] = new JArray(options.Games);
+            if (options.MaxPlayers > 0)
+                request["maxPlayers"] = options.MaxPlayers;
+            return await LobbyRequestAsync("lobbyCreate", request, true, cancellationToken);
+        }
+
+        // Lobbies the player may see, optionally only those for a game or cross-play protocol.
+        public async Awaitable<AtProtoResult<List<AtProtoLobby>>> ListLobbiesAsync(
+            string game = null,
+            string protocol = null,
+            CancellationToken cancellationToken = default)
+        {
+            var request = new JObject();
+            if (!string.IsNullOrEmpty(game))
+                request["game"] = game;
+            if (!string.IsNullOrEmpty(protocol))
+                request["protocol"] = protocol;
+            var result = await RequestAsync("lobbyList", request, cancellationToken);
+            if (!result.Succeeded)
+                return AtProtoResult<List<AtProtoLobby>>.Failure(result.Error);
+            var lobbies = new List<AtProtoLobby>();
+            foreach (var lobby in result.Value?["lobbies"] as JArray ?? new JArray())
+                lobbies.Add(AtProtoLobby.Parse(lobby));
+            return AtProtoResult<List<AtProtoLobby>>.Success(lobbies);
+        }
+
+        public Awaitable<AtProtoResult<AtProtoLobby>> GetLobbyAsync(
+            string lobby,
+            CancellationToken cancellationToken = default)
+            => LobbyRequestAsync("lobbyGet", new JObject { ["lobby"] = lobby }, false, cancellationToken);
+
+        // The lobby's You is Waiting when the join has to wait for the match to end.
+        public Awaitable<AtProtoResult<AtProtoLobby>> JoinLobbyAsync(
+            string lobby,
+            CancellationToken cancellationToken = default)
+            => LobbyRequestAsync("lobbyJoin", new JObject { ["lobby"] = lobby }, true, cancellationToken);
+
+        // Leaving a lobby the player hosts closes it.
+        public async Awaitable<AtProtoResult<bool>> LeaveLobbyAsync(
+            string lobby,
+            CancellationToken cancellationToken = default)
+        {
+            var result = await RequestAsync("lobbyLeave", new JObject { ["lobby"] = lobby }, cancellationToken);
+            if (!result.Succeeded)
+                return AtProtoResult<bool>.Failure(result.Error);
+            if (CurrentLobby?.Uri == lobby)
+                SetCurrentLobby(null);
+            return AtProtoResult<bool>.Success(true);
+        }
+
+        // Host only. Null leaves a value as it is; connection replaces the whole connection map.
+        public Awaitable<AtProtoResult<AtProtoLobby>> UpdateLobbyAsync(
+            string lobby,
+            bool? joinable = null,
+            string name = null,
+            Dictionary<string, string> connection = null,
+            CancellationToken cancellationToken = default)
+        {
+            var request = new JObject { ["lobby"] = lobby };
+            if (joinable.HasValue)
+                request["joinable"] = joinable.Value;
+            if (name != null)
+                request["name"] = name;
+            if (connection != null)
+                request["connection"] = JObject.FromObject(connection);
+            return LobbyRequestAsync("lobbyUpdate", request, false, cancellationToken);
+        }
+
+        public Awaitable<AtProtoResult<AtProtoLobby>> KickFromLobbyAsync(
+            string lobby,
+            string did,
+            CancellationToken cancellationToken = default)
+            => LobbyRequestAsync("lobbyKick", new JObject { ["lobby"] = lobby, ["did"] = did }, false, cancellationToken);
+
+        public async Awaitable<AtProtoResult<bool>> InviteToLobbyAsync(
+            string lobby,
+            string did,
+            CancellationToken cancellationToken = default)
+        {
+            var result = await RequestAsync("lobbyInvite", new JObject { ["lobby"] = lobby, ["did"] = did }, cancellationToken);
+            return result.Succeeded
+                ? AtProtoResult<bool>.Success(true)
+                : AtProtoResult<bool>.Failure(result.Error);
+        }
+
+        async Awaitable<AtProtoResult<AtProtoLobby>> LobbyRequestAsync(
+            string type,
+            JObject request,
+            bool makeCurrent,
+            CancellationToken cancellationToken)
+        {
+            var result = await RequestAsync(type, request, cancellationToken);
+            if (!result.Succeeded)
+                return AtProtoResult<AtProtoLobby>.Failure(result.Error);
+            var lobby = AtProtoLobby.Parse(type == "lobbyJoin" ? result.Value?["lobby"] : result.Value);
+            var inside = lobby.You is AtProtoLobbyRole.Host or AtProtoLobbyRole.Member or AtProtoLobbyRole.Waiting;
+            if (inside && (makeCurrent || CurrentLobby == null || CurrentLobby.Uri == lobby.Uri))
+                SetCurrentLobby(lobby);
+            else if (!inside && CurrentLobby?.Uri == lobby.Uri)
+                SetCurrentLobby(null);
+            return AtProtoResult<AtProtoLobby>.Success(lobby);
+        }
+
+        void SetCurrentLobby(AtProtoLobby lobby)
+        {
+            CurrentLobby = lobby;
+            LobbyVersion++;
+        }
+
+        void OnLobbyEvent(AtProtoLobbyEventType type, JObject data)
+        {
+            var view = type == AtProtoLobbyEventType.Updated ? AtProtoLobby.Parse(data?["lobby"]) : null;
+            var lobbyEvent = new AtProtoLobbyEvent
+            {
+                Type = type,
+                Lobby = view?.Uri ?? (string)data?["lobby"],
+                Did = (string)data?["did"],
+                Kicked = data?.Value<bool?>("kicked") ?? false,
+                Joinable = data?.Value<bool?>("joinable") ?? false,
+                View = view
+            };
+            LobbyEvents.Enqueue(lobbyEvent);
+            while (LobbyEvents.Count > MaxLobbyEvents)
+                LobbyEvents.Dequeue();
+
+            var current = CurrentLobby;
+            if (current == null || current.Uri != lobbyEvent.Lobby)
+                return;
+            switch (type)
+            {
+                case AtProtoLobbyEventType.Updated:
+                    SetCurrentLobby(view);
+                    break;
+                case AtProtoLobbyEventType.MemberJoined:
+                    if (current.Members.Exists(member => member.Did == lobbyEvent.Did))
+                        break;
+                    current.Members.Add(new AtProtoLobbyMember { Did = lobbyEvent.Did });
+                    current.MemberCount = current.Members.Count;
+                    LobbyVersion++;
+                    break;
+                case AtProtoLobbyEventType.MemberLeft:
+                    current.Members.RemoveAll(member => member.Did == lobbyEvent.Did);
+                    current.MemberCount = current.Members.Count;
+                    LobbyVersion++;
+                    if (lobbyEvent.Did == Did)
+                        SetCurrentLobby(null);
+                    break;
+                case AtProtoLobbyEventType.Joinable:
+                    current.Joinable = lobbyEvent.Joinable;
+                    LobbyVersion++;
+                    break;
+                case AtProtoLobbyEventType.Kicked:
+                case AtProtoLobbyEventType.Closed:
+                    SetCurrentLobby(null);
+                    break;
+            }
+        }
+
+        // Records in a space: the game's own Space or a lobby's (its Uri). Other players' records can be read in
+        // lobbies the player is in; writes go to the player's own repo and need consent for the collection in a lobby.
+        public async Awaitable<AtProtoResult<AtProtoSpaceRecord>> GetSpaceRecordAsync(
+            string space,
+            string repo,
+            string collection,
+            string rkey,
+            CancellationToken cancellationToken = default)
+        {
+            var result = await SpaceAsync("GET", "getRecord", new JObject
+            {
+                ["space"] = space,
+                ["repo"] = repo ?? Did,
+                ["collection"] = collection,
+                ["rkey"] = rkey
+            }, cancellationToken);
+            return result.Succeeded
+                ? AtProtoResult<AtProtoSpaceRecord>.Success(
+                    AtProtoSpaceRecord.Parse(result.Value, repo ?? Did, collection, rkey))
+                : AtProtoResult<AtProtoSpaceRecord>.Failure(result.Error);
+        }
+
+        // Every record repo wrote to collection in the space, all pages.
+        public async Awaitable<AtProtoResult<List<AtProtoSpaceRecord>>> ListSpaceRecordsAsync(
+            string space,
+            string repo,
+            string collection,
+            CancellationToken cancellationToken = default)
+        {
+            var records = new List<AtProtoSpaceRecord>();
+            string cursor = null;
+            do
+            {
+                var request = new JObject
+                {
+                    ["space"] = space,
+                    ["repo"] = repo ?? Did,
+                    ["collection"] = collection,
+                    ["limit"] = "100"
+                };
+                if (cursor != null)
+                    request["cursor"] = cursor;
+                var result = await SpaceAsync("GET", "listRecords", request, cancellationToken);
+                if (!result.Succeeded)
+                    return AtProtoResult<List<AtProtoSpaceRecord>>.Failure(result.Error);
+                foreach (var record in result.Value["records"] as JArray ?? new JArray())
+                    records.Add(AtProtoSpaceRecord.Parse(record, repo ?? Did, collection, null));
+                cursor = (string)result.Value["cursor"];
+            } while (!string.IsNullOrEmpty(cursor));
+            return AtProtoResult<List<AtProtoSpaceRecord>>.Success(records);
+        }
+
+        public Awaitable<AtProtoResult<AtProtoSpaceRecord>> PutSpaceRecordAsync(
+            string space,
+            string collection,
+            string rkey,
+            object record,
+            CancellationToken cancellationToken = default)
+            => WriteSpaceRecordAsync("putRecord", space, collection, rkey, record, cancellationToken);
+
+        public Awaitable<AtProtoResult<AtProtoSpaceRecord>> CreateSpaceRecordAsync(
+            string space,
+            string collection,
+            object record,
+            CancellationToken cancellationToken = default)
+            => WriteSpaceRecordAsync("createRecord", space, collection, null, record, cancellationToken);
+
+        public async Awaitable<AtProtoResult<bool>> DeleteSpaceRecordAsync(
+            string space,
+            string collection,
+            string rkey,
+            CancellationToken cancellationToken = default)
+        {
+            var result = await SpaceAsync("POST", "deleteRecord", new JObject
+            {
+                ["space"] = space,
+                ["repo"] = Did,
+                ["collection"] = collection,
+                ["rkey"] = rkey
+            }, cancellationToken);
+            return result.Succeeded
+                ? AtProtoResult<bool>.Success(true)
+                : AtProtoResult<bool>.Failure(result.Error);
+        }
+
+        async Awaitable<AtProtoResult<AtProtoSpaceRecord>> WriteSpaceRecordAsync(
+            string nsid,
+            string space,
+            string collection,
+            string rkey,
+            object record,
+            CancellationToken cancellationToken)
+        {
+            var value = record is JObject json ? (JObject)json.DeepClone() : JObject.FromObject(record);
+            if (value["$type"] == null)
+                value.AddFirst(new JProperty("$type", collection));
+            var request = new JObject
+            {
+                ["space"] = space,
+                ["repo"] = Did,
+                ["collection"] = collection,
+                ["record"] = value
+            };
+            if (rkey != null)
+                request["rkey"] = rkey;
+            var result = await SpaceAsync("POST", nsid, request, cancellationToken);
+            if (!result.Succeeded)
+                return AtProtoResult<AtProtoSpaceRecord>.Failure(result.Error);
+            var written = AtProtoSpaceRecord.Parse(result.Value, Did, collection, rkey);
+            written.Value = value;
+            return AtProtoResult<AtProtoSpaceRecord>.Success(written);
+        }
+
+        async Awaitable<AtProtoResult<JToken>> SpaceAsync(
+            string method,
+            string nsid,
+            JObject data,
+            CancellationToken cancellationToken)
+        {
+            nsid = "com.atproto.space." + nsid;
+            var result = await RequestAsync("xrpc", new JObject
+            {
+                ["method"] = method,
+                ["nsid"] = nsid,
+                [method == "GET" ? "params" : "body"] = data
+            }, cancellationToken);
+            if (!result.Succeeded)
+                return AtProtoResult<JToken>.Failure(result.Error);
+            var status = result.Value?.Value<long?>("status") ?? 0;
+            var body = result.Value?["body"];
+            if (status < 200 || status >= 300)
+                return AtProtoResult<JToken>.Failure(new AtProtoRequestError(
+                    "The launcher XRPC call to " + nsid + " failed with HTTP " + status + ".",
+                    status,
+                    body?.ToString(Formatting.None)));
+            return AtProtoResult<JToken>.Success(body ?? new JObject());
+        }
+
         // Drains incoming messages. Called by waiting requests and by AtProtoLogin every frame.
         public void Update()
         {
@@ -294,16 +620,27 @@ namespace AtProtoUnity
                         case "sessionChanged":
                             Did = (string)data?["did"];
                             Handle = (string)data?["handle"];
+                            Space = (string)data?["space"];
                             SessionVersion++;
+                            LobbyEvents.Clear();
+                            if (CurrentLobby != null)
+                                SetCurrentLobby(null);
                             break;
                         case "join":
                             Join = new AtProtoLauncherJoin
                             {
                                 Did = (string)data?["did"],
                                 Handle = (string)data?["handle"],
-                                Join = (string)data?["join"]
+                                Join = (string)data?["join"],
+                                Lobby = (string)data?["lobby"]
                             };
                             break;
+                        case "lobbyUpdated": OnLobbyEvent(AtProtoLobbyEventType.Updated, data); break;
+                        case "lobbyMemberJoined": OnLobbyEvent(AtProtoLobbyEventType.MemberJoined, data); break;
+                        case "lobbyMemberLeft": OnLobbyEvent(AtProtoLobbyEventType.MemberLeft, data); break;
+                        case "lobbyJoinable": OnLobbyEvent(AtProtoLobbyEventType.Joinable, data); break;
+                        case "lobbyKicked": OnLobbyEvent(AtProtoLobbyEventType.Kicked, data); break;
+                        case "lobbyClosed": OnLobbyEvent(AtProtoLobbyEventType.Closed, data); break;
                     }
                     continue;
                 }
@@ -398,5 +735,163 @@ namespace AtProtoUnity
         public string Did;
         public string Handle;
         public string Join;
+        // Set when the player joined a lobby from the launcher; the player is already in it.
+        public string Lobby;
+    }
+
+    public enum AtProtoLobbyAccess { Public, Friends, Invite }
+
+    public enum AtProtoLobbyRole { None, Host, Member, Waiting, Kicked }
+
+    public enum AtProtoLobbyEventType { Updated, MemberJoined, MemberLeft, Joinable, Kicked, Closed }
+
+    [Serializable]
+    public sealed class AtProtoLobbyOptions
+    {
+        public AtProtoLobbyAccess Access;
+        // at:// URI of the cross-play protocol the players speak.
+        public string Protocol;
+        public string Name;
+        // 0 for no limit, otherwise 2 to 64.
+        public int MaxPlayers;
+        public bool Joinable = true;
+        public string Game;
+        public string[] Games;
+        public string Relay;
+        // Up to 16 values players need to reach the host.
+        public Dictionary<string, string> Connection;
+    }
+
+    public sealed class AtProtoLobby
+    {
+        // Also the lobby's space, for the space record calls.
+        public string Uri;
+        public string Id;
+        public string Record;
+        public string Host;
+        public string App;
+        public string Game;
+        public List<string> Games = new();
+        public string Name;
+        public AtProtoLobbyAccess Access;
+        public bool Joinable;
+        public int MaxPlayers;
+        public int MemberCount;
+        public int WaitingCount;
+        // Only filled for hosts and members.
+        public List<AtProtoLobbyMember> Members = new();
+        public string CrossplayUri;
+        public string Transport;
+        public string Protocol;
+        public string ProtocolName;
+        public string ProtocolVersion;
+        public string Relay;
+        public Dictionary<string, string> Connection = new();
+        public AtProtoLobbyRole You;
+        public string CreatedAt;
+        public string UpdatedAt;
+
+        public static AtProtoLobby Parse(JToken json)
+        {
+            var lobby = new AtProtoLobby();
+            if (json is not JObject data)
+                return lobby;
+            lobby.Uri = (string)data["uri"];
+            lobby.Id = (string)data["id"];
+            lobby.Record = (string)data["record"];
+            lobby.Host = (string)data["host"];
+            lobby.App = (string)data["app"];
+            lobby.Game = (string)data["game"];
+            foreach (var game in data["games"] as JArray ?? new JArray())
+                lobby.Games.Add((string)game);
+            lobby.Name = (string)data["name"];
+            lobby.Access = (string)data["access"] switch
+            {
+                "friends" => AtProtoLobbyAccess.Friends,
+                "invite" => AtProtoLobbyAccess.Invite,
+                _ => AtProtoLobbyAccess.Public
+            };
+            lobby.Joinable = data.Value<bool?>("joinable") ?? false;
+            lobby.MaxPlayers = data.Value<int?>("maxPlayers") ?? 0;
+            lobby.MemberCount = data.Value<int?>("memberCount") ?? 0;
+            lobby.WaitingCount = data.Value<int?>("waitingCount") ?? 0;
+            foreach (var member in data["members"] as JArray ?? new JArray())
+                lobby.Members.Add(new AtProtoLobbyMember
+                {
+                    Did = (string)member["did"],
+                    JoinedAt = (string)member["joinedAt"]
+                });
+            if (data["crossplay"] is JObject crossplay)
+            {
+                lobby.CrossplayUri = (string)crossplay["uri"];
+                lobby.Transport = (string)crossplay["transport"];
+                lobby.Protocol = (string)crossplay["protocol"]?["uri"];
+                lobby.ProtocolName = (string)crossplay["protocol"]?["name"];
+                lobby.ProtocolVersion = (string)crossplay["protocol"]?["version"];
+                lobby.Relay = (string)crossplay["relay"];
+                if (crossplay["connection"] is JObject connection)
+                    foreach (var pair in connection)
+                        lobby.Connection[pair.Key] = (string)pair.Value;
+            }
+            lobby.You = (string)data["you"] switch
+            {
+                "host" => AtProtoLobbyRole.Host,
+                "member" => AtProtoLobbyRole.Member,
+                "waiting" => AtProtoLobbyRole.Waiting,
+                "kicked" => AtProtoLobbyRole.Kicked,
+                _ => AtProtoLobbyRole.None
+            };
+            lobby.CreatedAt = (string)data["createdAt"];
+            lobby.UpdatedAt = (string)data["updatedAt"];
+            return lobby;
+        }
+    }
+
+    public sealed class AtProtoLobbyMember
+    {
+        public string Did;
+        public string JoinedAt;
+    }
+
+    public sealed class AtProtoLobbyEvent
+    {
+        public AtProtoLobbyEventType Type;
+        public string Lobby;
+        // MemberJoined and MemberLeft.
+        public string Did;
+        // MemberLeft, when the host kicked them.
+        public bool Kicked;
+        // Joinable.
+        public bool Joinable;
+        // Updated.
+        public AtProtoLobby View;
+    }
+
+    public sealed class AtProtoSpaceRecord
+    {
+        public string Uri;
+        public string Repo;
+        public string Collection;
+        public string Rkey;
+        public string Cid;
+        public JToken Value;
+
+        public T ToObject<T>() => Value.ToObject<T>();
+
+        public static AtProtoSpaceRecord Parse(JToken json, string repo, string collection, string rkey)
+        {
+            var uri = (string)json?["uri"];
+            if (rkey == null)
+                rkey = (string)json?["rkey"] ?? uri?.Substring(uri.LastIndexOf('/') + 1);
+            return new AtProtoSpaceRecord
+            {
+                Uri = uri,
+                Repo = repo,
+                Collection = collection,
+                Rkey = rkey,
+                Cid = (string)json?["cid"],
+                Value = json?["value"]
+            };
+        }
     }
 }
