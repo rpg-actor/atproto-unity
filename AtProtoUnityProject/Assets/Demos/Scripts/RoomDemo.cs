@@ -50,9 +50,32 @@ public class RoomDemo : MonoBehaviour
         while (Login.State != AtProtoLoginState.Authenticated)
             await Awaitable.NextFrameAsync(destroyCancellationToken);
         Player.Handle = Login.Session.Handle;
+        // -wander walks the player around by itself, for machines nobody is sitting at.
+        if (HasArgument("-wander"))
+        {
+            Player.GetComponent<PlayerInput25D>().enabled = false;
+            var wander = Player.gameObject.AddComponent<Wander25D>();
+            wander.Walker = Player.GetComponent<Walker25D>();
+            wander.Pace = 0.8f;
+        }
         Status = "Signed in as @" + Login.Session.Handle;
         await RefreshAsync();
+
+        // -host and -join start or find a room without clicks.
+        if (HasArgument("-host"))
+            await HostAsync();
+        while (HasArgument("-join") && Launcher.CurrentLobby == null)
+        {
+            var room = Lobbies.Find(lobby => lobby.Name == LobbyName && lobby.Joinable);
+            if (room != null)
+                await JoinAsync(room.Uri);
+            else
+                await Awaitable.WaitForSecondsAsync(3, destroyCancellationToken);
+            await RefreshAsync();
+        }
     }
+
+    static bool HasArgument(string name) => Array.IndexOf(Environment.GetCommandLineArgs(), name) >= 0;
 
     void Update()
     {
@@ -74,6 +97,9 @@ public class RoomDemo : MonoBehaviour
 
         Receive();
         SyncRemotes();
+        FallBack(Player);
+        foreach (var remote in remotes.Values)
+            FallBack(remote.Actor);
         if (Launcher.NetLobby != null && Time.time >= nextSend && Player.Status == RpgActorStatus.Ready)
         {
             nextSend = Time.time + 1 / SendRate;
@@ -165,6 +191,32 @@ public class RoomDemo : MonoBehaviour
             Destroy(remotes[id].Actor.gameObject);
             remotes.Remove(id);
         }
+    }
+
+    static Texture2D placeholder;
+
+    // Players without an rpg.actor character still need a body: a plain figure, labelled with their handle.
+    static void FallBack(RpgActor actor)
+    {
+        if (actor.Status != RpgActorStatus.Failed || actor.Source == RpgActorSource.Texture)
+            return;
+        if (!placeholder)
+        {
+            placeholder = new Texture2D(96, 128, TextureFormat.RGBA32, false) { filterMode = FilterMode.Point };
+            var pixels = new Color32[96 * 128];
+            for (var y = 0; y < 128; y++)
+            for (var x = 0; x < 96; x++)
+            {
+                int fx = x % 32 - 16, fy = y % 32;
+                var head = fx * fx + (fy - 22) * (fy - 22) < 30;
+                var body = Mathf.Abs(fx) < 6 && fy > 2 && fy < 17;
+                pixels[y * 96 + x] = head ? new Color32(240, 200, 160, 255) : body ? new Color32(70, 120, 220, 255) : default;
+            }
+            placeholder.SetPixels32(pixels);
+            placeholder.Apply();
+        }
+        actor.Sheet = placeholder;
+        actor.Source = RpgActorSource.Texture;
     }
 
     // The character loads by handle when the profile names one, so the label reads well; otherwise by DID.
