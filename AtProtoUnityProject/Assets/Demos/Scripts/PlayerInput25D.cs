@@ -10,5 +10,5 @@ public class PlayerInput25D : MonoBehaviour
 
     private void Awake() => _move = InputSystem.actions.FindAction("Player/Move");
 
-    private void Update() => Walker.Move = Prompt.Done ? _move.ReadValue<Vector2>() : Vector2.zero;
+    private void Update() => Walker.Move = !Prompt || Prompt.Done ? _move.ReadValue<Vector2>() : Vector2.zero;
 }
