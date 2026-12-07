@@ -14,6 +14,7 @@ namespace AtProtoUnity
         readonly AtProtoClient transport;
         readonly Func<CancellationToken, Awaitable<AtProtoResult<AtProtoAuthSession>>> refresh;
         readonly TimeSpan refreshSkew;
+        readonly AtProtoLauncher launcher;
         AtProtoDpopKeyPair keyPair;
         string dpopNonce;
         AtProtoAuthSession session;
@@ -23,8 +24,10 @@ namespace AtProtoUnity
             AtProtoAuthSession session,
             AtProtoDpopKeyPair keyPair,
             TimeSpan refreshSkew,
-            Func<CancellationToken, Awaitable<AtProtoResult<AtProtoAuthSession>>> refresh)
+            Func<CancellationToken, Awaitable<AtProtoResult<AtProtoAuthSession>>> refresh,
+            AtProtoLauncher launcher = null)
         {
+            this.launcher = launcher;
             this.transport = transport;
             this.session = session;
             this.keyPair = keyPair;
@@ -73,6 +76,37 @@ namespace AtProtoUnity
                 body,
                 contentType,
                 cancellationToken);
+        }
+
+        // A service auth token for aud, signed by the player's account.
+        public async Awaitable<AtProtoResult<string>> GetServiceAuthAsync(
+            string aud,
+            string lxm = null,
+            long? exp = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(aud))
+                return AtProtoResult<string>.Failure(
+                    new AtProtoRequestError("A service auth audience is required."));
+            if (launcher != null)
+                return await launcher.ServiceAuthAsync(aud.Trim(), lxm, exp, cancellationToken);
+            if (session == null)
+                return AtProtoResult<string>.Failure(
+                    new AtProtoRequestError("An authenticated AT Protocol session is required."));
+
+            var query = new Dictionary<string, string> { ["aud"] = aud.Trim() };
+            if (!string.IsNullOrWhiteSpace(lxm))
+                query["lxm"] = lxm.Trim();
+            if (exp.HasValue)
+                query["exp"] = exp.Value.ToString();
+            var response = await GetJsonAsync<ServiceAuthResponse>(
+                AtProtoClient.BuildXrpcUrl(session.PdsEndpoint, "com.atproto.server.getServiceAuth", query),
+                cancellationToken);
+            if (!response.Succeeded)
+                return AtProtoResult<string>.Failure(response.Error);
+            return string.IsNullOrEmpty(response.Value?.Token)
+                ? AtProtoResult<string>.Failure(new AtProtoRequestError("The service auth response had no token."))
+                : AtProtoResult<string>.Success(response.Value.Token);
         }
 
         public async Awaitable<AtProtoResult<T>> GetJsonAsync<T>(
@@ -328,6 +362,8 @@ namespace AtProtoUnity
             string contentType,
             CancellationToken cancellationToken)
         {
+            if (launcher != null)
+                return await launcher.XrpcAsync(method, url, body, contentType, cancellationToken);
             if (session.LoginMethod != AtProtoLoginMethod.OAuth)
             {
                 return await transport.SendAsync(
@@ -407,6 +443,11 @@ namespace AtProtoUnity
             [JsonProperty("uri")] public string Uri { get; set; }
             [JsonProperty("cid")] public string Cid { get; set; }
             [JsonProperty("value")] public JToken Value { get; set; }
+        }
+
+        sealed class ServiceAuthResponse
+        {
+            [JsonProperty("token")] public string Token { get; set; }
         }
 
         sealed class DescribeRepoResponse

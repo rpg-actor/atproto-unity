@@ -26,6 +26,7 @@ namespace AtProtoUnity.Editor
         SerializedProperty blobPermission;
         SerializedProperty identityEndpoint;
         SerializedProperty plcDirectoryEndpoint;
+        SerializedProperty launcherDevGameUri;
         IReadOnlyList<string> permissionSearchResults = Array.Empty<string>();
         string permissionSearchMessage;
         string permissionSearchPrefix;
@@ -44,6 +45,7 @@ namespace AtProtoUnity.Editor
             blobPermission = serializedObject.FindProperty("blobPermission");
             identityEndpoint = serializedObject.FindProperty("identityEndpoint");
             plcDirectoryEndpoint = serializedObject.FindProperty("plcDirectoryEndpoint");
+            launcherDevGameUri = serializedObject.FindProperty("launcherDevGameUri");
         }
 
         public override void OnInspectorGUI()
@@ -59,6 +61,13 @@ namespace AtProtoUnity.Editor
             EditorGUILayout.PropertyField(handle, new GUIContent("Default handle"));
 
             DrawResolutionEndpoints();
+
+            EditorGUILayout.Space(6f);
+            EditorGUILayout.LabelField("Launcher", EditorStyles.boldLabel);
+            EditorGUILayout.PropertyField(launcherDevGameUri, new GUIContent("Dev game URI"));
+            EditorGUILayout.HelpBox(
+                "Games started by the atmosphere launcher always use its session. Set a dev game URI to use a launcher running in dev mode from Play mode; without a launcher, login falls back to the method above.",
+                MessageType.Info);
 
             if (method == 0)
             {

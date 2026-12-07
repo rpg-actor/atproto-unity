@@ -9,7 +9,8 @@ namespace AtProtoUnity
     public enum AtProtoLoginMethod
     {
         OAuth,
-        Password
+        Password,
+        Launcher
     }
 
     public enum AtProtoOAuthRedirectMode

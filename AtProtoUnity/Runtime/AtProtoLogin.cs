@@ -25,10 +25,13 @@ namespace AtProtoUnity
         [SerializeField] AtProtoLoginMethod loginMethod = AtProtoLoginMethod.OAuth;
         [SerializeField] List<AtProtoRecordPermission> recordPermissions = new();
         [SerializeField] AtProtoBlobPermission blobPermission = new();
+        [SerializeField] string launcherDevGameUri;
 
         AtProtoClient client;
         AtProtoAuthenticatedClient authenticatedClient;
         AtProtoDpopKeyPair dpopKeyPair;
+        AtProtoLauncher launcher;
+        int launcherSessionVersion;
         CancellationTokenSource operationCancellation;
         TaskCompletionSource<AtProtoResult<AtProtoAuthSession>> refreshTask;
         IAtProtoOAuthRedirectHandlerFactory redirectHandlerFactory;
@@ -85,6 +88,16 @@ namespace AtProtoUnity
             set => loginMethod = value;
         }
 
+        // Set this to the game's AT-URI to use a launcher running in dev mode from the editor or a dev build.
+        public string LauncherDevGameUri
+        {
+            get => launcherDevGameUri;
+            set => launcherDevGameUri = value;
+        }
+
+        public bool UsesLauncher => AtProtoLauncher.WasLaunched || !string.IsNullOrWhiteSpace(launcherDevGameUri);
+        public AtProtoLauncher Launcher => launcher;
+
         public AtProtoLoginState State => state;
         public AtProtoAuthSession Session => session;
         public AtProtoIdentity Identity => session?.ToIdentity();
@@ -121,6 +134,36 @@ namespace AtProtoUnity
             EnsureRuntime();
         }
 
+        void Start()
+        {
+            if (UsesLauncher && session == null)
+                Begin(cancellationToken => LoginLauncherAsync(false, cancellationToken));
+        }
+
+        void Update()
+        {
+            if (launcher == null)
+                return;
+            launcher.Update();
+            if (session?.LoginMethod == AtProtoLoginMethod.Launcher && !launcher.IsConnected)
+            {
+                ClearSession();
+                Fail(new AtProtoRequestError("The launcher connection closed."));
+                return;
+            }
+            if (state == AtProtoLoginState.Authorizing || launcher.SessionVersion == launcherSessionVersion)
+                return;
+
+            launcherSessionVersion = launcher.SessionVersion;
+            if (string.IsNullOrEmpty(launcher.Did))
+            {
+                ClearSession();
+                SetState(AtProtoLoginState.SignedOut);
+            }
+            else if (session?.Did != launcher.Did)
+                Begin(cancellationToken => LoginLauncherAsync(false, cancellationToken));
+        }
+
         public void Login()
         {
             Begin(cancellationToken => LoginAsync(null, cancellationToken));
@@ -133,15 +176,85 @@ namespace AtProtoUnity
             return LoginAsync(LoginMethod, requestedHandle, null, cancellationToken);
         }
 
-        public Awaitable<AtProtoResult<AtProtoAuthSession>> LoginAsync(
+        // Uses the launcher's session when the launcher started the game or a dev game URI is set,
+        // and falls back to the given method when no launcher answers (unless the launcher started the game).
+        public async Awaitable<AtProtoResult<AtProtoAuthSession>> LoginAsync(
             AtProtoLoginMethod method,
             string requestedHandle,
             string secret,
             CancellationToken cancellationToken = default)
         {
+            if (UsesLauncher || method == AtProtoLoginMethod.Launcher)
+            {
+                var launched = await LoginLauncherAsync(true, cancellationToken);
+                if (launched.Succeeded || AtProtoLauncher.WasLaunched || method == AtProtoLoginMethod.Launcher)
+                    return launched;
+                Debug.LogWarning("AT Protocol: no launcher session (" + launched.Error.Message
+                    + "); falling back to " + method + " login.", this);
+            }
+
             return method == AtProtoLoginMethod.OAuth
-                ? LoginOAuthAsync(requestedHandle, cancellationToken)
-                : LoginWithSecretAsync(method, requestedHandle, secret, cancellationToken);
+                ? await LoginOAuthAsync(requestedHandle, cancellationToken)
+                : await LoginWithSecretAsync(method, requestedHandle, secret, cancellationToken);
+        }
+
+        async Awaitable<AtProtoResult<AtProtoAuthSession>> LoginLauncherAsync(
+            bool reportFailure,
+            CancellationToken cancellationToken)
+        {
+            EnsureRuntime();
+            SetState(AtProtoLoginState.Authorizing);
+            lastError = null;
+            if (launcher == null || !launcher.IsConnected)
+            {
+                launcher?.Dispose();
+                launcher = null;
+                var connected = await AtProtoLauncher.ConnectAsync(launcherDevGameUri, cancellationToken);
+                if (!connected.Succeeded)
+                    return reportFailure || AtProtoLauncher.WasLaunched
+                        ? Fail(connected.Error)
+                        : SignedOut(connected.Error);
+                launcher = connected.Value;
+                Debug.Log("AT Protocol: connected to the launcher for " + launcher.GameUri + ".", this);
+            }
+
+            while (string.IsNullOrEmpty(launcher.Did))
+            {
+                launcher.Update();
+                if (!launcher.IsConnected)
+                    return Fail(new AtProtoRequestError("The launcher connection closed."));
+                await Awaitable.NextFrameAsync(cancellationToken);
+            }
+
+            launcherSessionVersion = launcher.SessionVersion;
+            var did = launcher.Did;
+            var pds = await client.ResolvePdsAsync(did, cancellationToken);
+            if (!pds.Succeeded)
+                return Fail(pds.Error);
+
+            ActivateSession(
+                new AtProtoAuthSession(
+                    did,
+                    launcher.Handle,
+                    pds.Value,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    DateTime.MaxValue,
+                    AtProtoLoginMethod.Launcher),
+                null);
+            return AtProtoResult<AtProtoAuthSession>.Success(session);
+        }
+
+        AtProtoResult<AtProtoAuthSession> SignedOut(AtProtoRequestError error)
+        {
+            lastError = error;
+            SetState(AtProtoLoginState.SignedOut);
+            return AtProtoResult<AtProtoAuthSession>.Failure(error);
         }
 
         async Awaitable<AtProtoResult<AtProtoAuthSession>> LoginOAuthAsync(
@@ -387,19 +500,27 @@ namespace AtProtoUnity
         public void Logout()
         {
             CancelOperation();
+            launcher?.Dispose();
+            launcher = null;
+            ClearSession();
+            lastError = null;
+            SetState(AtProtoLoginState.SignedOut);
+        }
+
+        void ClearSession()
+        {
             sessionVersion++;
             authenticatedClient = null;
             dpopKeyPair?.Dispose();
             dpopKeyPair = null;
             session = null;
-            lastError = null;
-            SetState(AtProtoLoginState.SignedOut);
             SessionChanged?.Invoke(null);
         }
 
         void OnDestroy()
         {
             CancelOperation();
+            launcher?.Dispose();
             dpopKeyPair?.Dispose();
         }
 
@@ -821,12 +942,14 @@ namespace AtProtoUnity
 
         void ActivateSession(AtProtoAuthSession value, AtProtoDpopKeyPair keyPair)
         {
+            var viaLauncher = value.LoginMethod == AtProtoLoginMethod.Launcher;
             authenticatedClient = new AtProtoAuthenticatedClient(
                 client,
                 value,
                 keyPair,
                 AccessTokenRefreshSkew,
-                RefreshAsync);
+                viaLauncher ? null : RefreshAsync,
+                viaLauncher ? launcher : null);
             if (!ReferenceEquals(dpopKeyPair, keyPair))
                 dpopKeyPair?.Dispose();
             dpopKeyPair = keyPair;
