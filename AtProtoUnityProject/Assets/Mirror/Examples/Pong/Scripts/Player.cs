@@ -1,4 +1,5 @@
 using UnityEngine;
+using UnityEngine.InputSystem;
 
 namespace Mirror.Examples.Pong
 {
@@ -14,10 +15,20 @@ namespace Mirror.Examples.Pong
             // don't control other player's rackets
             if (isLocalPlayer)
 #if UNITY_6000_0_OR_NEWER
-                rigidbody2d.linearVelocity = new Vector2(0, Input.GetAxisRaw("Vertical")) * speed * Time.fixedDeltaTime;
+                rigidbody2d.linearVelocity = new Vector2(0, Vertical()) * speed * Time.fixedDeltaTime;
 #else
-                rigidbody2d.velocity = new Vector2(0, Input.GetAxisRaw("Vertical")) * speed * Time.fixedDeltaTime;
+                rigidbody2d.velocity = new Vector2(0, Vertical()) * speed * Time.fixedDeltaTime;
 #endif
+        }
+
+        // The Input System's keys, for projects that turned the old Input class off.
+        static float Vertical()
+        {
+            var keyboard = Keyboard.current;
+            if (keyboard == null) return 0;
+            var up = keyboard.upArrowKey.isPressed || keyboard.wKey.isPressed;
+            var down = keyboard.downArrowKey.isPressed || keyboard.sKey.isPressed;
+            return (up ? 1 : 0) - (down ? 1 : 0);
         }
     }
 }
