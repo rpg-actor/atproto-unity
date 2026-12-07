@@ -21,11 +21,18 @@ mergeInto(LibraryManager.library, {
       Module.atmosphereSocket.close();
     }
     Module.atmosphereInbox = [];
+    Module.atmosphereDatagrams = [];
     try {
       var socket = new WebSocket(UTF8ToString(urlPtr));
+      socket.binaryType = 'arraybuffer';
       socket.onmessage = function (event) {
-        if (Module.atmosphereSocket === socket && typeof event.data === 'string') {
+        if (Module.atmosphereSocket !== socket) {
+          return;
+        }
+        if (typeof event.data === 'string') {
           Module.atmosphereInbox.push(event.data);
+        } else if (Module.atmosphereDatagrams.length < 4096) {
+          Module.atmosphereDatagrams.push(new Uint8Array(event.data));
         }
       };
       Module.atmosphereSocket = socket;
@@ -62,10 +69,31 @@ mergeInto(LibraryManager.library, {
     return buffer;
   },
 
+  AtProtoLauncher_SendBinary: function (framePtr, length) {
+    var socket = Module.atmosphereSocket;
+    if (socket && socket.readyState === 1) {
+      socket.send(HEAPU8.slice(framePtr, framePtr + length));
+    }
+  },
+
+  // The next datagram frame's length after copying it into the buffer, or -1 when there is none.
+  AtProtoLauncher_TakeBinary: function (framePtr, capacity) {
+    var datagrams = Module.atmosphereDatagrams;
+    while (datagrams && datagrams.length > 0) {
+      var frame = datagrams.shift();
+      if (frame.length <= capacity) {
+        HEAPU8.set(frame, framePtr);
+        return frame.length;
+      }
+    }
+    return -1;
+  },
+
   AtProtoLauncher_Close: function () {
     var socket = Module.atmosphereSocket;
     Module.atmosphereSocket = null;
     Module.atmosphereInbox = [];
+    Module.atmosphereDatagrams = [];
     if (socket) {
       socket.close();
     }

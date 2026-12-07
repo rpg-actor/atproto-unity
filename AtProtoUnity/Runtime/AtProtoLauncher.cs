@@ -42,12 +42,27 @@ namespace AtProtoUnity
         public readonly Queue<AtProtoLobbyEvent> LobbyEvents = new();
         public const int MaxLobbyEvents = 64;
 
+        // Realtime datagrams through the launcher, which hole-punches to the other players in a lobby.
+        // Unreliable and unordered; players in the lobby can see each other's IP addresses.
+        public const int MaxDatagram = 1200;
+        // The lobby the net is open in, or null.
+        public string NetLobby { get; private set; }
+        // By peer id; peers that left are removed.
+        public readonly Dictionary<ushort, AtProtoNetPeer> NetPeers = new();
+        // Goes up whenever NetPeers or NetLobby changes.
+        public int NetVersion { get; private set; }
+        // Datagrams as they arrive; the oldest are dropped past MaxDatagrams.
+        public readonly Queue<AtProtoDatagram> Datagrams = new();
+        public const int MaxDatagrams = 4096;
+        readonly byte[] sendFrame = new byte[7 + MaxDatagram];
+
         readonly Dictionary<int, JObject> responses = new();
         int nextId;
 #if UNITY_WEBGL && !UNITY_EDITOR
         public bool IsConnected => AtProtoLauncher_State() == 1;
 #else
         readonly ConcurrentQueue<string> incoming = new();
+        readonly ConcurrentQueue<byte[]> incomingBinary = new();
         NamedPipeClientStream pipe;
         volatile bool closed;
 
@@ -284,7 +299,11 @@ namespace AtProtoUnity
             AtProtoLobbyOptions options,
             CancellationToken cancellationToken = default)
         {
-            var crossplay = new JObject { ["protocol"] = options.Protocol, ["transport"] = "atproto" };
+            var crossplay = new JObject
+            {
+                ["protocol"] = options.Protocol,
+                ["transport"] = string.IsNullOrEmpty(options.Transport) ? "atproto" : options.Transport
+            };
             if (!string.IsNullOrEmpty(options.Relay))
                 crossplay["relay"] = options.Relay;
             if (options.Connection != null)
@@ -596,9 +615,115 @@ namespace AtProtoUnity
             return AtProtoResult<JToken>.Success(body ?? new JObject());
         }
 
+        // Opens the net in a lobby the player is in; peers then appear in NetPeers as the launcher reaches them.
+        public async Awaitable<AtProtoResult<bool>> NetOpenAsync(
+            string lobby,
+            CancellationToken cancellationToken = default)
+        {
+            var result = await RequestAsync("netOpen", new JObject { ["lobby"] = lobby }, cancellationToken);
+            if (!result.Succeeded)
+                return AtProtoResult<bool>.Failure(result.Error);
+            NetLobby = lobby;
+            NetPeers.Clear();
+            foreach (var peer in result.Value?["peers"] as JArray ?? new JArray())
+                SetNetPeer(peer as JObject);
+            NetVersion++;
+            return AtProtoResult<bool>.Success(true);
+        }
+
+        public async Awaitable<AtProtoResult<bool>> NetCloseAsync(CancellationToken cancellationToken = default)
+        {
+            var result = await RequestAsync("netClose", new JObject(), cancellationToken);
+            ClearNet();
+            return result.Succeeded ? AtProtoResult<bool>.Success(true) : AtProtoResult<bool>.Failure(result.Error);
+        }
+
+        // Sends to one peer, or to every connected peer when peer is 0. False if it can't be sent.
+        public bool NetSend(ushort peer, byte[] data, int offset, int count)
+        {
+            if (NetLobby == null || count > MaxDatagram || !IsConnected)
+                return false;
+#if UNITY_WEBGL && !UNITY_EDITOR
+            const int start = 0;
+#else
+            const int start = 4;
+            var length = 3 + count;
+            sendFrame[0] = (byte)length;
+            sendFrame[1] = (byte)(length >> 8);
+            sendFrame[2] = (byte)(length >> 16);
+            sendFrame[3] = (byte)((length >> 24) | 0x80);
+#endif
+            sendFrame[start] = 1;
+            sendFrame[start + 1] = (byte)peer;
+            sendFrame[start + 2] = (byte)(peer >> 8);
+            Buffer.BlockCopy(data, offset, sendFrame, start + 3, count);
+#if UNITY_WEBGL && !UNITY_EDITOR
+            AtProtoLauncher_SendBinary(sendFrame, start + 3 + count);
+#else
+            Write(sendFrame, start + 3 + count);
+#endif
+            return true;
+        }
+
+        public bool NetSend(ushort peer, ArraySegment<byte> data) => NetSend(peer, data.Array, data.Offset, data.Count);
+
+        void SetNetPeer(JObject data)
+        {
+            if (data == null)
+                return;
+            var id = data.Value<ushort>("id");
+            var state = (string)data["state"] switch
+            {
+                "connected" => AtProtoNetPeerState.Connected,
+                "lost" => AtProtoNetPeerState.Lost,
+                "left" => AtProtoNetPeerState.Left,
+                _ => AtProtoNetPeerState.Connecting
+            };
+            if (state == AtProtoNetPeerState.Left)
+            {
+                NetPeers.Remove(id);
+                return;
+            }
+            NetPeers[id] = new AtProtoNetPeer
+            {
+                Id = id,
+                Did = (string)data["did"],
+                State = state,
+                Path = (string)data["path"],
+                Rtt = data.Value<float?>("rtt") ?? 0
+            };
+        }
+
+        void ClearNet()
+        {
+            NetLobby = null;
+            NetPeers.Clear();
+            Datagrams.Clear();
+            NetVersion++;
+        }
+
+        void OnDatagram(byte[] frame, int length)
+        {
+            if (length < 3 || frame[0] != 2 || NetLobby == null)
+                return;
+            var data = new byte[length - 3];
+            Buffer.BlockCopy(frame, 3, data, 0, data.Length);
+            Datagrams.Enqueue(new AtProtoDatagram { From = (ushort)(frame[1] | frame[2] << 8), Data = data });
+            while (Datagrams.Count > MaxDatagrams)
+                Datagrams.Dequeue();
+        }
+
         // Drains incoming messages. Called by waiting requests and by AtProtoLogin every frame.
         public void Update()
         {
+#if UNITY_WEBGL && !UNITY_EDITOR
+            int length;
+            while ((length = AtProtoLauncher_TakeBinary(receiveFrame, receiveFrame.Length)) >= 0)
+                OnDatagram(receiveFrame, length);
+#else
+            while (incomingBinary.TryDequeue(out var frame))
+                OnDatagram(frame, frame.Length);
+#endif
             string json;
             while ((json = Take()) != null)
             {
@@ -625,6 +750,17 @@ namespace AtProtoUnity
                             LobbyEvents.Clear();
                             if (CurrentLobby != null)
                                 SetCurrentLobby(null);
+                            ClearNet();
+                            break;
+                        case "netPeer":
+                            if ((string)data?["lobby"] != NetLobby)
+                                break;
+                            SetNetPeer(data);
+                            NetVersion++;
+                            break;
+                        case "netClosed":
+                            if ((string)data?["lobby"] == NetLobby)
+                                ClearNet();
                             break;
                         case "join":
                             Join = new AtProtoLauncherJoin
@@ -661,6 +797,8 @@ namespace AtProtoUnity
         }
 
 #if UNITY_WEBGL && !UNITY_EDITOR
+        readonly byte[] receiveFrame = new byte[3 + MaxDatagram];
+
         static void Send(string json) => AtProtoLauncher_Send(json);
         static string Take() => AtProtoLauncher_Take();
 
@@ -670,6 +808,8 @@ namespace AtProtoUnity
         [DllImport("__Internal")] static extern void AtProtoLauncher_Send(string json);
         [DllImport("__Internal")] static extern string AtProtoLauncher_Take();
         [DllImport("__Internal")] static extern void AtProtoLauncher_Close();
+        [DllImport("__Internal")] static extern void AtProtoLauncher_SendBinary(byte[] frame, int length);
+        [DllImport("__Internal")] static extern int AtProtoLauncher_TakeBinary(byte[] frame, int capacity);
 #else
         void Send(string json)
         {
@@ -680,12 +820,17 @@ namespace AtProtoUnity
             frame[2] = (byte)(body.Length >> 16);
             frame[3] = (byte)(body.Length >> 24);
             Buffer.BlockCopy(body, 0, frame, 4, body.Length);
+            Write(frame, frame.Length);
+        }
+
+        void Write(byte[] frame, int length)
+        {
             try
             {
-                pipe.Write(frame, 0, frame.Length);
+                pipe.Write(frame, 0, length);
                 pipe.Flush();
             }
-            catch (IOException)
+            catch (Exception exception) when (exception is IOException or ObjectDisposedException or InvalidOperationException)
             {
                 closed = true;
             }
@@ -700,13 +845,18 @@ namespace AtProtoUnity
                 var header = new byte[4];
                 while (ReadExactly(header))
                 {
-                    var length = header[0] | header[1] << 8 | header[2] << 16 | header[3] << 24;
-                    if (length < 0 || length > MaxFrameBytes)
+                    // Bit 31 marks a binary datagram frame; the rest is the length.
+                    var binary = (header[3] & 0x80) != 0;
+                    var length = header[0] | header[1] << 8 | header[2] << 16 | (header[3] & 0x7f) << 24;
+                    if (length > MaxFrameBytes)
                         break;
                     var body = new byte[length];
                     if (!ReadExactly(body))
                         break;
-                    incoming.Enqueue(Encoding.UTF8.GetString(body));
+                    if (binary)
+                        incomingBinary.Enqueue(body);
+                    else
+                        incoming.Enqueue(Encoding.UTF8.GetString(body));
                 }
             }
             catch (Exception)
@@ -741,6 +891,26 @@ namespace AtProtoUnity
 
     public enum AtProtoLobbyAccess { Public, Friends, Invite }
 
+    public enum AtProtoNetPeerState { Connecting, Connected, Lost, Left }
+
+    public sealed class AtProtoNetPeer
+    {
+        // Small number the launcher gives each player while the net is open; NetSend takes it.
+        public ushort Id;
+        public string Did;
+        public AtProtoNetPeerState State;
+        // "lan" or "public" once connected.
+        public string Path;
+        // Milliseconds between the launchers.
+        public float Rtt;
+    }
+
+    public sealed class AtProtoDatagram
+    {
+        public ushort From;
+        public byte[] Data;
+    }
+
     public enum AtProtoLobbyRole { None, Host, Member, Waiting, Kicked }
 
     public enum AtProtoLobbyEventType { Updated, MemberJoined, MemberLeft, Joinable, Kicked, Closed }
@@ -757,6 +927,8 @@ namespace AtProtoUnity
         public bool Joinable = true;
         public string Game;
         public string[] Games;
+        // "atproto", or "udp-punch" for games that use the launcher's net.
+        public string Transport = "atproto";
         public string Relay;
         // Up to 16 values players need to reach the host.
         public Dictionary<string, string> Connection;
