@@ -24,6 +24,7 @@ public class LauncherDemo : MonoBehaviour
 
     AtProtoLauncher Launcher => Login.Launcher;
     AtProtoLauncherJoin handledJoin;
+    string lobbyUri;
     Vector2 scroll;
 
     async Awaitable Start()
@@ -51,6 +52,11 @@ public class LauncherDemo : MonoBehaviour
     {
         if (Launcher == null)
             return;
+        if (Launcher.CurrentLobby?.Uri != lobbyUri)
+        {
+            lobbyUri = Launcher.CurrentLobby?.Uri;
+            LobbyRecords = new List<AtProtoSpaceRecord>();
+        }
         while (Launcher.LobbyEvents.Count > 0)
         {
             var lobbyEvent = Launcher.LobbyEvents.Dequeue();
@@ -211,7 +217,7 @@ public class LauncherDemo : MonoBehaviour
             foreach (var member in lobby.Members)
                 text.AppendLine("  " + member.Did + (member.Did == lobby.Host ? " (host)" : ""));
             foreach (var record in LobbyRecords)
-                text.AppendLine("  " + record.Repo + " " + record.Rkey + ": " + record.Value);
+                text.AppendLine("  " + record.Repo + " " + record.Rkey + ": " + record.Value?.ToString(Newtonsoft.Json.Formatting.None));
             GUILayout.Label(text.ToString());
             GUILayout.BeginHorizontal();
             if (GUILayout.Button("Leave"))
